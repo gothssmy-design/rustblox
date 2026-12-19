@@ -7,6 +7,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
@@ -18,7 +19,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    TerminateProcess,
+    QueryFullProcessImageNameW, TerminateProcess,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
@@ -32,6 +33,24 @@ use crate::types::Msg;
 use eframe::egui;
 
 pub const CMD_KEY: &str = r"Software\Classes\roblox-player\shell\open\command";
+static LAST_KNOWN_PLAYER: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn remember_running_player(path: PathBuf) {
+    let cache = LAST_KNOWN_PLAYER.get_or_init(|| Mutex::new(None));
+    if let Ok(mut cached) = cache.lock() {
+        *cached = Some(path);
+    }
+}
+
+fn cached_player() -> Option<PathBuf> {
+    LAST_KNOWN_PLAYER
+        .get()?
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|path| path.is_file())
+        .cloned()
+}
 
 pub fn extract_player_exe_from_command(cmd: &str) -> Option<PathBuf> {
     let trimmed = cmd.trim();
@@ -116,7 +135,7 @@ pub fn find_player() -> Option<PathBuf> {
         }
     }
 
-    best.map(|(_, path)| path)
+    best.map(|(_, path)| path).or_else(cached_player)
 }
 
 pub fn apply_fps_setting(target_fps: Option<u32>) -> Result<(), String> {
@@ -196,6 +215,21 @@ fn read_process_cmdline(handle: HANDLE) -> String {
     }
 }
 
+fn read_process_image_path(handle: HANDLE) -> Option<PathBuf> {
+    let mut buffer = vec![0u16; 32_768];
+    let mut len = buffer.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) };
+    if ok == FALSE || len == 0 || len as usize > buffer.len() {
+        return None;
+    }
+    let path = PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize]));
+    let is_player = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("RobloxPlayerBeta.exe"));
+    (is_player && path.is_file()).then_some(path)
+}
+
 fn filetime_to_unix_ms(ft: FILETIME) -> u64 {
     let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
     ticks.saturating_sub(116_444_736_000_000_000) / 10_000
@@ -272,6 +306,11 @@ pub fn enumerate_roblox_processes() -> (Vec<RbxProc>, HashMap<u32, PathBuf>) {
                     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
                     if !h.is_null() {
                         let cmdline = read_process_cmdline(h);
+                        if is_player {
+                            if let Some(path) = read_process_image_path(h) {
+                                remember_running_player(path);
+                            }
+                        }
                         let start_ms = if is_player {
                             read_process_start_ms(h)
                         } else {
@@ -683,13 +722,25 @@ pub fn launch_from_uri(uri: &str, preclean_tray: bool) -> Result<(), String> {
     if preclean_tray && settings.auto_close_roblox && close_tray_roblox_processes() > 0 {
         thread::sleep(Duration::from_millis(100));
     }
-    let player = find_player()
-        .ok_or("Roblox is not installed. Install it once from roblox.com first.")?;
-    Command::new(player)
-        .arg(uri)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+
+    if let Some(player) = find_player() {
+        match Command::new(player).arg(uri).spawn() {
+            Ok(_) => return Ok(()),
+            Err(direct_error) => {
+                return open::that(uri).map_err(|protocol_error| {
+                    format!(
+                        "Could not launch Roblox directly ({direct_error}) or through its registered link handler ({protocol_error}). Install Roblox Player from roblox.com and try again."
+                    )
+                });
+            }
+        }
+    }
+
+    open::that(uri).map_err(|e| {
+        format!(
+            "Could not open the Roblox game link ({e}). Install Roblox Player from roblox.com and try again."
+        )
+    })
 }
 
 pub fn build_place_launcher_url(
